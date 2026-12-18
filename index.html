@@ -10000,12 +10000,26 @@ if ('serviceWorker' in navigator) {
 //   ปัญหาเดิม: แอปเปิดค้าง (PWA) ไม่รู้ว่ามีโค้ดใหม่ จนกว่าจะ reload/ล้าง cache เอง
 //   วิธี: เทียบ ETag/Last-Modified ของ index.html (HEAD, no-store) — ไม่ต้อง bump version เอง
 //   เจอใหม่ → แบนเนอร์ "แตะเพื่ออัปเดต" (ไม่รีโหลดเอง กันขัดจังหวะแพค/อัดวิดีโอ)
-let _appVersionTag = null, _updatePrompted = false;
+//   ⚠️ เคยเด้ง "มีเวอร์ชันใหม่" ตลอดทั้งที่ไม่ได้ deploy: GitHub Pages ส่ง ETag สลับไปมาระหว่าง
+//      "abc" กับ W/"abc" (แล้วแต่ CDN ส่งแบบบีบอัดหรือไม่) → ตัด W/ ทิ้ง + ยืนยันด้วยแฮชเนื้อไฟล์จริงก่อนเด้ง
+let _appVersionTag = null, _appVersionHash = null, _updatePrompted = false;
 async function _readIndexTag() {
   try {
     const res = await fetch('./index.html', { method: 'HEAD', cache: 'no-store' });
     if (!res.ok) return null;
-    return res.headers.get('etag') || res.headers.get('last-modified') || null;
+    const t = res.headers.get('etag') || res.headers.get('last-modified') || null;
+    return t ? t.replace(/^W\//, '') : null;
+  } catch(e) { return null; }
+}
+// แฮชเนื้อ index.html (no-cache = ถ้าไม่เปลี่ยน server ตอบ 304 → ไม่ต้องโหลดใหม่ทั้งไฟล์)
+async function _readIndexHash() {
+  try {
+    const res = await fetch('./index.html', { cache: 'no-cache' });
+    if (!res.ok) return null;
+    const buf = await res.arrayBuffer();
+    if (!(window.crypto && crypto.subtle)) return String(buf.byteLength);
+    const h = await crypto.subtle.digest('SHA-256', buf);
+    return Array.from(new Uint8Array(h)).map(b => b.toString(16).padStart(2, '0')).join('');
   } catch(e) { return null; }
 }
 function _showUpdateBanner() {
@@ -10023,12 +10037,18 @@ async function _checkAppUpdate() {
   if (_updatePrompted || !_appVersionTag || !navigator.onLine) return;
   const tag = await _readIndexTag();
   if (!tag || tag === _appVersionTag) return;
+  // ETag ต่าง ≠ โค้ดต่างเสมอ → เทียบเนื้อไฟล์จริงก่อน
+  const hash = await _readIndexHash();
+  if (!hash) return;
+  if (_appVersionHash && hash === _appVersionHash) { _appVersionTag = tag; return; }
+  if (!_appVersionHash) { _appVersionHash = hash; _appVersionTag = tag; return; }
   _updatePrompted = true;
   _showUpdateBanner();
 }
 (async function _initVersionWatch() {
   _appVersionTag = await _readIndexTag();
   if (!_appVersionTag) return; // host ไม่ส่ง etag/last-modified → ข้าม (กัน false alarm)
+  _appVersionHash = await _readIndexHash();
   document.addEventListener('visibilitychange', () => { if (!document.hidden) _checkAppUpdate(); });
   window.addEventListener('online', _checkAppUpdate);
   setInterval(_checkAppUpdate, 15 * 60 * 1000); // เช็คทุก 15 นาที + ตอนสลับกลับมาหน้าจอ
