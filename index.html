@@ -7317,6 +7317,28 @@ function normSku(sku, marketplace) {
   return s;
 }
 
+/* ===== SKU-FALLBACK-START — แถว TikTok ที่ช่อง Seller SKU ว่าง =====
+   SKU ของร้าน = "B" + SKU ID ของ TikTok (เทียบไฟล์จริง 18,876 แถว ตรง 18,874)
+   เคยพลาด 24 ธ.ค. 2569: ลงขาย BG24 Duo โดยลืมใส่ Seller SKU แถวพวกนั้นถูกข้ามเงียบ ๆ
+   พัสดุ 11 ใบสแกนแล้วไม่ขึ้นรายการ และกล่องที่ซื้อคู่กับรุ่นอื่นขาด BG24 ไปจากรายการโดยไม่มีอะไรบอก */
+function skuFromTiktokId(raw) {
+  const id = cellToStr(raw);
+  /* ลงท้าย 000 = เลขยาวถูกโปรแกรมตารางปัดเศษ ใช้ไม่ได้ (จะไปตรงกับสินค้าผิดตัว) */
+  return /^\d{15,20}$/.test(id) && !/000$/.test(id) ? 'B' + id : '';
+}
+
+/** ตำแหน่งคอลัมน์เสริมจากหัวตาราง — ชื่อต้องตรงทั้งคำ · -1 = ไม่มี */
+function extraColumns(marketplace, headerRow) {
+  const headers = (headerRow || []).map(_normHeader);
+  const find = (names) => headers.findIndex(h => names.includes(h));
+  return {
+    skuId: marketplace === 'tiktok' ? find(['sku id']) : -1,
+    name: find(['product name', 'ชื่อสินค้า', 'item name', 'itemname']),
+    variation: find(['variation', 'ชื่อตัวเลือก']),
+  };
+}
+/* ===== SKU-FALLBACK-END ===== */
+
 // ===== DRAG & DROP + selected files list =====
 // เก็บ File[] ที่ผู้ใช้เลือก (รวมจาก click และ drop) — input.files แก้ตรงๆ ไม่ได้
 // เราจึงใช้ตัวแปรนี้เป็น source of truth แล้ว sync ไป input.files ด้วย DataTransfer
@@ -7605,13 +7627,31 @@ async function readAndExtractFile(file) {
   };
   const startRow = useMap.headerRows || 1;
 
+  const extra = extraColumns(marketplace, rows[0]);
+  const _isBlankSku = (v) => !v || v === 'UNDEFINED';
+  /** SKU ของแถว — ช่อง Seller SKU ว่าง (TikTok) ใช้ SKU ID แทน */
+  const _skuOf = (row) => {
+    const own = normSku(cellToStr(row[useMap.sku]), marketplace);
+    if (!_isBlankSku(own)) return own;
+    return extra.skuId >= 0 ? skuFromTiktokId(row[extra.skuId]) : '';
+  };
+  /* สินค้าที่ช่อง SKU ว่าง — ไว้เตือนตัวใหญ่ก่อนอัป · fixed = หา SKU แทนให้แล้ว · missing = ไม่เข้าคิว */
+  const skuIssues = { fixed: {}, missing: {} };
+  const _noteSkuIssue = (row, tracking, sku) => {
+    const cell = (i) => (i >= 0 ? cellToStr(row[i]) : '');
+    const label = [cell(extra.name) || 'ไม่ทราบชื่อสินค้า', cell(extra.variation)].filter(Boolean).join(' · ');
+    const group = sku ? skuIssues.fixed : skuIssues.missing;
+    const entry = group[label] || (group[label] = { sku, trackings: [] });
+    if (!entry.trackings.includes(tracking)) entry.trackings.push(tracking);
+  };
+
   /* ยอดที่ลูกค้าจ่ายของแต่ละบรรทัด — ช่องทางที่ยังไม่ได้ผูกช่องราคาได้ null (ใบนั้นจะไม่มียอด) */
   const amountCfg = resolveAmountColumns(marketplace, rows[0]);
   /* แถวที่จะถูกส่งเข้าคิวจริง — ต้องตรงกับเงื่อนไขข้ามแถวด้านล่าง
      ไม่งั้นแถวที่ถูกข้ามจะกินส่วนแบ่งของยอดบิลไปเฉย ๆ แล้วยอดพัสดุขาด */
   const _usableRow = (row) => {
     const tk = cellToStr(row[useMap.tracking]).toUpperCase();
-    const sk = normSku(cellToStr(row[useMap.sku]), marketplace);
+    const sk = _skuOf(row);
     if (!tk || !sk || tk === 'UNDEFINED' || sk === 'UNDEFINED') return false;
     return tk.length >= 5 && !tk.includes(' ');
   };
@@ -7623,9 +7663,10 @@ async function readAndExtractFile(file) {
       for (let i = startRow; i < rows.length; i++) {
         const row = rows[i]; if (!row) { _recordSkip('null_row', i, row); continue; }
         const tracking = cellToStr(row[useMap.tracking]).toUpperCase();
-        const sku      = normSku(cellToStr(row[useMap.sku]), marketplace);
+        const sku      = _skuOf(row);
         if (!tracking || !sku || tracking === 'UNDEFINED' || sku === 'UNDEFINED') {
           _recordSkip(!tracking ? 'no_tracking' : 'no_sku', i, row);
+          if (tracking && tracking !== 'UNDEFINED') _noteSkuIssue(row, tracking, '');
           continue;
         }
         const key = tracking + '|' + sku;
@@ -7658,16 +7699,18 @@ async function readAndExtractFile(file) {
       for (let i = startRow; i < rows.length; i++) {
         const row = rows[i]; if (!row) { _recordSkip('null_row', i, row); continue; }
         const tracking = cellToStr(row[useMap.tracking]).toUpperCase();
-        const sku      = normSku(cellToStr(row[useMap.sku]), marketplace);
+        const sku      = _skuOf(row);
         const qty      = parseInt(row[useMap.qty]) || 1;
         if (!tracking || !sku || tracking === 'UNDEFINED' || sku === 'UNDEFINED') {
           _recordSkip(!tracking ? 'no_tracking' : 'no_sku', i, row);
+          if (tracking && tracking !== 'UNDEFINED') _noteSkuIssue(row, tracking, '');
           continue;
         }
         if (tracking.length < 5 || tracking.includes(' ')) {
           _recordSkip('bad_tracking_format', i, row);
           continue;
         }
+        if (_isBlankSku(normSku(cellToStr(row[useMap.sku]), marketplace))) _noteSkuIssue(row, tracking, sku);
         const key = tracking + '|' + sku;
         trackingSkuMap[key] = (trackingSkuMap[key] || 0) + qty;
         if (amounts[i] > 0) amountBySkuKey[key] = (amountBySkuKey[key] || 0) + amounts[i];
@@ -7720,7 +7763,7 @@ async function readAndExtractFile(file) {
     console.warn(`[${marketplace}] ${file.name}: ข้าม ${skipped.count}/${totalDataRows} แถว`, skipped.reasons, skipped.examples);
   }
   console.log(`[${marketplace}] ${file.name}: ราคา ${amountInfo.column || '— ไม่มีช่องราคา'} · ${amountInfo.parcels} ใบ · ${amountInfo.total} บาท`);
-  return { file, marketplace, extractData, remarkMap, orderInfoMap, skipped, totalDataRows, amountInfo };
+  return { file, marketplace, extractData, remarkMap, orderInfoMap, skipped, totalDataRows, amountInfo, skuIssues };
 }
 
 // ===== Concurrency helper — รัน task พร้อมกันได้สูงสุด `limit` ตัว =====
@@ -7887,6 +7930,9 @@ async function _uploadResultsParallel(items, concurrency = 1) {
    ซึ่งเป็นเรื่องปกติ ไม่ใช่ไฟล์เสีย — คิวรอแพคใช้เลขพัสดุเป็นตัวจับคู่ตอนสแกน */
 function _emptyFileReason(r) {
   const reasons = (r.skipped && r.skipped.reasons) || {};
+  if (reasons.no_sku > 0 && !reasons.no_tracking) {
+    return `ไม่มี SKU สักแถว (${reasons.no_sku} แถว) — ไปใส่ SKU ผู้ขายที่สินค้าในช่องทางนั้น แล้วโหลดไฟล์ใหม่มาอัป`;
+  }
   const noTk = reasons.no_tracking || 0;
   const total = r.totalDataRows || 0;
   if (noTk > 0 && noTk >= total * 0.5) {
@@ -7941,6 +7987,51 @@ function _noAmountWarnHtml(results) {
   if (!mps.length) return '';
   const list = mps.map(m => names[m] || m).join(' · ');
   return `<div style="margin-top:6px; padding:8px 10px; background:#fff3cd; border-left:3px solid #d4a017; border-radius:6px; font-size:0.84rem; color:#7a5a10;">💰 ยังอ่านราคาจากไฟล์ของ <strong>${escHtml(list)}</strong> ไม่ได้ — อัปได้ตามปกติ แค่ใบพวกนี้จะไม่มียอดใน "ยอดส่งออกรายวัน"</div>`;
+}
+
+/**
+ * กล่องเตือน "สินค้าไม่มี SKU" — อยู่บนสุดของหน้าสรุป ทั้งก่อนอัปและหลังอัป
+ * แดง = ใบนั้นจะไม่มีรายการให้ตรวจ (หรือขาดสินค้าตัวนี้ไป) · เหลือง = หา SKU แทนให้แล้ว แต่ควรไปใส่ที่ต้นทาง
+ */
+function _skuWarnHtml(results) {
+  const merge = (kind) => {
+    const out = {};
+    for (const r of results) {
+      for (const [label, e] of Object.entries((r.skuIssues && r.skuIssues[kind]) || {})) {
+        const t = out[label] || (out[label] = { sku: e.sku, trackings: new Set() });
+        e.trackings.forEach(x => t.trackings.add(x));
+      }
+    }
+    return Object.entries(out);
+  };
+  const parcelsOf = (list) => new Set(list.flatMap(([, e]) => [...e.trackings])).size;
+  const rowsHtml = (list, withTracking) => {
+    const shown = list.slice(0, 8).map(([label, e]) => {
+      const tks = [...e.trackings];
+      const detail = withTracking
+        ? `พัสดุ ${tks.slice(0, 5).map(escHtml).join(', ')}${tks.length > 5 ? ` และอีก ${tks.length - 5} ใบ` : ''}`
+        : `SKU ที่ต้องใส่: ${escHtml(e.sku)}`;
+      return `<div style="margin-top:6px; line-height:1.4;">• ${escHtml(label)}<br><span style="font-size:0.78rem; word-break:break-all;">${detail}</span></div>`;
+    }).join('');
+    return shown + (list.length > 8 ? `<div style="margin-top:6px;">และอีก ${list.length - 8} รายการ</div>` : '');
+  };
+  const missing = merge('missing'), fixed = merge('fixed');
+  let html = '';
+  if (missing.length) {
+    html += `<div data-sku-warn="missing" style="margin-bottom:10px; padding:12px; background:#fdecea; border:2px solid #c62828; border-radius:8px; color:#8e1b1b; font-size:0.88rem;">
+      <div style="font-size:1.05rem; font-weight:700;">⚠ สินค้าไม่มี SKU — ${parcelsOf(missing)} ใบจะมีรายการไม่ครบ</div>
+      <div style="margin-top:2px;">ตอนสแกนจะไม่ขึ้นสินค้าเหล่านี้ ต้องเช็กกับใบปะหน้าเอง</div>
+      ${rowsHtml(missing, true)}
+    </div>`;
+  }
+  if (fixed.length) {
+    html += `<div data-sku-warn="fixed" style="margin-bottom:10px; padding:10px 12px; background:#fff3cd; border-left:4px solid #d4a017; border-radius:8px; color:#7a5a10; font-size:0.86rem;">
+      <div style="font-weight:700;">ช่อง SKU ผู้ขายใน TikTok ว่าง — หา SKU แทนให้แล้ว ${parcelsOf(fixed)} ใบ</div>
+      <div style="margin-top:2px;">สแกนได้ตามปกติ แต่ควรไปใส่ SKU ใน TikTok ไม่งั้นสต๊อกใน Page365 อาจไม่ถูกตัด</div>
+      ${rowsHtml(fixed, false)}
+    </div>`;
+  }
+  return html;
 }
 
 async function processFileUpload() {
@@ -8061,6 +8152,7 @@ async function processFileUpload() {
     title: `ตรวจสอบข้อมูลก่อนอัปโหลด`,
     html: `
       <div style="text-align:left; font-size:0.9rem; color:#7a6440; line-height:1.7;">
+        ${_skuWarnHtml(results)}
         <div>📦 พัสดุรวม: <strong>${allTracking.size} ใบ</strong></div>
         <div>📋 รายการสินค้ารวม: <strong>${totalItems} รายการ</strong></div>
         <div>📝 หมายเหตุลูกค้า: <strong>${totalRemark} ใบ</strong></div>
@@ -8207,6 +8299,7 @@ async function processFileUpload() {
     Swal.fire({
       title: totalParseSkipped > 0 ? 'สำเร็จ (มีคำเตือน)' : 'สำเร็จ',
       html: `<div style="text-align:left;line-height:1.8;">
+        ${_skuWarnHtml(results)}
         <div>✅ <strong>เข้าคิวรอแพคที่ Hub: ${totalCount} รายการ</strong></div>
         <div style="font-size:0.85rem;color:#7a6440;">จากที่อ่านได้ทั้งหมด ${totalSent} รายการ ใน ${results.length} ไฟล์</div>
         ${amountLine}
